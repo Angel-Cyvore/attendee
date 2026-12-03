@@ -290,8 +290,10 @@ function startMeeting(signature) {
         console.log('onReceiveChatMsg', chatMessage);
 
         try {
-            // MeetingChatListWatcher (zoom_web_redux_interceptor.js) may have sent it from the store already.
-            if (window.meetingChatListWatcher && !window.meetingChatListWatcher.markSent(chatMessage.content.messageId, chatMessage.content.text))
+            // Record the message so MeetingChatListWatcher (zoom_web_redux_interceptor.js) doesn't also send it from
+            // the store. False when the store already sent it, which only happens if this callback fires more than
+            // the watcher's SEND_DELAY_MS after the store update.
+            if (window.meetingChatListWatcher && !window.meetingChatListWatcher.markSentByCallback(chatMessage.content.messageId))
                 return;
 
             window.ws.sendJson({
@@ -716,7 +718,16 @@ function getZoomMeetingOptions() {
 // When an account limits chat reactions, the Zoom UI only offers these (compared without skin tone or variation selector)
 const ZOOM_LIMITED_CHAT_REACTION_EMOJIS = ['\u{1F44F}', '\u{1F44D}', '\u{1F602}', '\u{1F62E}', '\u{2764}', '\u{1F389}'];
 
-function sendChatMessageReactionOrGetError(messageId, emoji, action) {
+function isZoomLimitedChatReactionEmoji(emoji) {
+    return ZOOM_LIMITED_CHAT_REACTION_EMOJIS.includes(emoji.replace(/[\u{FE0F}\u{1F3FB}-\u{1F3FF}]/gu, ''));
+}
+
+// The thunk keys voteMap by the emoji without zero width characters.
+function hasSelfReaction(chatItem, emoji) {
+    return !!chatItem.voteMap?.get?.(emoji.replace(/[\u200B-\u200D\uFEFF]/g, ''))?.selfSent;
+}
+
+function sendChatMessageReactionOrGetError(messageId, emoji, action, fallbackEmoji) {
     const store = window.__reduxStore;
     if (!store)
         return 'Redux store not found';
@@ -731,15 +742,18 @@ function sendChatMessageReactionOrGetError(messageId, emoji, action) {
     const meetingOptions = getZoomMeetingOptions();
     if (meetingOptions?.isEnableMeetingChatReaction === false)
         return 'Chat reactions are disabled in this meeting';
-    if (action === 'add' && meetingOptions?.newMeetingChatExperience?.emojiScopeSelectInMeetingChat) {
-        const baseEmoji = emoji.replace(/[\u{FE0F}\u{1F3FB}-\u{1F3FF}]/gu, '');
-        if (!ZOOM_LIMITED_CHAT_REACTION_EMOJIS.includes(baseEmoji))
+    if (action === 'add' && meetingOptions?.newMeetingChatExperience?.emojiScopeSelectInMeetingChat && !isZoomLimitedChatReactionEmoji(emoji)) {
+        // The client's fallback for meetings that limit chat reactions, when it's one they allow
+        if (!fallbackEmoji || !isZoomLimitedChatReactionEmoji(fallbackEmoji))
             return 'This meeting only allows these chat reactions: \u{1F44F} \u{1F44D} \u{1F602} \u{1F62E} \u{2764}\u{FE0F} \u{1F389}';
+        emoji = fallbackEmoji;
     }
+    // Removing takes down whichever of the two the bot put up
+    if (action === 'remove' && fallbackEmoji && !hasSelfReaction(chatItem, emoji) && hasSelfReaction(chatItem, fallbackEmoji))
+        emoji = fallbackEmoji;
 
-    // The thunk toggles, so only dispatch it when it will do what was asked. It keys voteMap by the emoji without zero width characters.
-    const voteMapKey = emoji.replace(/[\u200B-\u200D\uFEFF]/g, '');
-    const alreadyReacted = !!chatItem.voteMap?.get?.(voteMapKey)?.selfSent;
+    // The thunk toggles, so only dispatch it when it will do what was asked.
+    const alreadyReacted = hasSelfReaction(chatItem, emoji);
     if ((action === 'add') === alreadyReacted)
         return null;
 
@@ -763,10 +777,10 @@ function sendChatMessageReactionOrGetError(messageId, emoji, action) {
     return null;
 }
 
-function sendChatMessageReaction(messageId, emoji, action) {
+function sendChatMessageReaction(messageId, emoji, action, fallbackEmoji) {
     let error;
     try {
-        error = sendChatMessageReactionOrGetError(messageId, emoji, action);
+        error = sendChatMessageReactionOrGetError(messageId, emoji, action, fallbackEmoji);
     } catch (e) {
         error = e.message;
     }
